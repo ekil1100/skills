@@ -13,7 +13,13 @@
     },
     {
       "name": "like",
-      "skills": ["./commit-push", "./loop-review-fix", "./wiki-save", "./vite-plus"]
+      "skills": [
+        "./commit-push",
+        "./loop-review-fix",
+        "./wiki-save",
+        "./wiki-search",
+        "./vite-plus"
+      ]
     },
     {
       "name": "other",
