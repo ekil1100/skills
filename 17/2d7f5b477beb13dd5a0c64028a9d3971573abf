@@ -1,0 +1,63 @@
+README.md
+  s_4dd8ed37fbccb4::t_995820f7585537 67
+  s_4dd8ed37fbccb4::t_2336bf9348d793 70,73
+  s_4dd8ed37fbccb4::t_f5a79aa1de63a2 74
+ets-runtime/references/arksteed/development.md
+  s_4dd8ed37fbccb4::t_120f99d16f25d4 1,5,284
+  s_4dd8ed37fbccb4::t_d99e9c565805c2 3,9,11-13,17,40,98,100,103-104,106,110,123,131,137,139-140,252
+ark-cli/SKILL.md
+  s_4dd8ed37fbccb4::t_0a62c3b01e64fe 3
+ets-runtime/evals/evals.json
+  s_4dd8ed37fbccb4::t_105bb07245e25c 13,18
+  s_4dd8ed37fbccb4::t_558f2259f7a5ec 1-12,14-17,20-23
+  s_4dd8ed37fbccb4::t_2948f4af45a7a8 19
+.claude-plugin/marketplace.json
+  s_4dd8ed37fbccb4::t_354e1c2715e08d 10
+ets-runtime/SKILL.md
+  s_4dd8ed37fbccb4::t_f059e1bb6ad692 1-2,4-8,10-15,17-26,40-99,114-132,134-137,149-168,170-171
+  s_4dd8ed37fbccb4::t_fbc6989dc07bc8 9,27-39,169
+  s_4dd8ed37fbccb4::t_fcc42f1c1c7ed9 3,16,100-113,133,138-148
+ets-runtime/references/arksteed/references/jit-performance-tests.md
+  s_4dd8ed37fbccb4::t_d99e9c565805c2 1-8,10-209
+  s_4dd8ed37fbccb4::t_e0712d183688b9 9
+ets-runtime/references/arksteed/scripts/run_with_history.py
+  s_4dd8ed37fbccb4::t_d99e9c565805c2 1-223
+ets-runtime/references/arksteed/tests/test_run_with_history.py
+  s_4dd8ed37fbccb4::t_d99e9c565805c2 1-226
+oh-pr/SKILL.md
+  s_4dd8ed37fbccb4::t_0db34226a93e03 117,121
+  s_4dd8ed37fbccb4::t_ee3eb6bc61a9ae 35,111,113-116,119,125-135,159,164
+  s_4dd8ed37fbccb4::t_254cd9d57a2344 118,120
+  s_4dd8ed37fbccb4::t_508ebef8ab7af3 123-124,157,179
+  s_4dd8ed37fbccb4::t_3e4af7e74d63e6 122
+  s_4dd8ed37fbccb4::t_c7d1f8320ab631 158
+ets-runtime/references/arksteed/references/full-functional-tests.md
+  s_4dd8ed37fbccb4::t_93a9308dcf9b53 9
+  s_4dd8ed37fbccb4::t_d99e9c565805c2 1-8,10-102
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "5.30.9",
+  "base_commit_sha": "172d7f5b477beb13dd5a0c64028a9d3971573abf",
+  "prompts": {},
+  "humans": {
+    "h_9f6eb7bcfa009d": {
+      "author": "like <zhenglike@h-partners.com>"
+    }
+  },
+  "sessions": {
+    "s_4dd8ed37fbccb4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1e781-3764-76ea-98bd-83477c357c5e",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "like <zhenglike@h-partners.com>",
+      "custom_attributes": {
+        "stats_models": {"gpt-6-astra":{"additions":1339,"deletions":73}},
+        "stats_total_additions": 1339,
+        "stats_total_deletions": 73
+      }
+    }
+  }
+}
