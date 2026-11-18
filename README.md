@@ -64,11 +64,13 @@ npx skills add https://github.com/ekil1100/skills --skill d8-binary -y -g
 npx skills add https://github.com/ekil1100/skills --skill ark-cli -y -g
 ```
 
-**arksteed** - 开发、优化、调试和检视 ArkSteed JIT 编译器，包含源码对照、实现报告、按需功能测试及 JIT-Bench 性能测试。远端构建或测试配合 `ets-runtime-remote-build` 使用。
+**ets-runtime** - 独立覆盖 ETS Runtime 开发、调试和检视，包括通用运行时、汇编解释器、C++ 解释器及 ArkSteed JIT 内部开发。内置 ArkSteed 开发参考、功能与性能测试指南及运行记录脚本。旧 AOT/JIT 已废弃，仅作按需历史参考。
 
 ```shell
-npx skills add https://github.com/ekil1100/skills --skill arksteed -y -g
+npx skills add https://github.com/ekil1100/skills --skill ets-runtime -y -g
 ```
+
+例如：“修复属性读取在 C++ 解释器与汇编解释器中的差异，并核对 ArkSteed 调用方。”
 
 **ets-runtime-remote-build** - 在 SSH 主机 `work` 对齐精确提交、自动 stash 并按 Git 文件清单镜像源码，执行构建或测试，支持 ARM64/QEMU 环境检查；默认跳过 `ark sync`。
 

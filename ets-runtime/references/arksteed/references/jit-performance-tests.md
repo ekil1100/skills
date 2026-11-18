@@ -6,7 +6,7 @@
 
 ## 持久输出接口与限制
 
-遵循主文档的[运行历史与输出目录](../SKILL.md#运行历史与输出目录)。本 skill 独立给出以下性能测试方法与命令；需要自动记录时，使用本 skill 自带的 `$history_runner`（`scripts/run_with_history.py`）：`python3 "$history_runner" --repo "$runtime_root" --command '<命令体>'`。如果执行环境已经提供持久日志与结果目录，直接执行相同命令体，不要求额外包装。**下面独立的 `./jb-py` shell 块均在 JIT-Bench 根目录执行，示例使用 `$ARK_RESULTS_DIR` 归集结果，但不限制外部工具的保存目录。** 可沿用工具默认目录或用户指定目录，记录实际路径并按需复制归档；跨轮比较使用原始 JSON 的已确认绝对路径，派生报告写本轮目录，不改写旧记录。
+遵循主文档的[运行历史与输出目录](../development.md#运行历史与输出目录)。本文独立给出以下性能测试方法与命令；需要自动记录时，使用随参考文档分发的 `$history_runner`（相对本文为 `../scripts/run_with_history.py`）：`python3 "$history_runner" --repo "$runtime_root" --command '<命令体>'`。如果执行环境已经提供持久日志与结果目录，直接执行相同命令体，不要求额外包装。**下面独立的 `./jb-py` shell 块均在 JIT-Bench 根目录执行，示例使用 `$ARK_RESULTS_DIR` 归集结果，但不限制外部工具的保存目录。** 可沿用工具默认目录或用户指定目录，记录实际路径并按需复制归档；跨轮比较使用原始 JSON 的已确认绝对路径，派生报告写本轮目录，不改写旧记录。
 
 - `run --out` 实际是**文件名前缀**，不是目录参数。需要指定目录时，可传已存在目录内的**绝对路径前缀**，如 `--out "$ARK_RESULTS_DIR/ark-loop-sum"`；输出为此前缀加 `-performance[-noosr]-<timestamp>.json/.md`。使用默认或相对前缀时核对工具实际解析出的路径；仅改 cwd 或设置 `TMPDIR` 不保证改变报告目录。
 - 绝对前缀可行的原因：CLI 原样传 `label`，报告器拼出带时间戳文件名，再调用 `os.path.join(OUT_DIR, absolute_name)`，绝对路径会取代 `OUT_DIR`。报告器只自动创建默认 `OUT_DIR`，不会为此前缀创建父目录；运行前确保 `$ARK_RESULTS_DIR` 已存在，自建子目录时显式 `mkdir -p`。它仍可能创建 checkout 的空 `results/`，但 JSON/Markdown 直接写指定的持久路径，不把该空目录当历史。

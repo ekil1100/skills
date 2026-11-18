@@ -1,6 +1,6 @@
 ---
 name: ark-cli
-description: 使用 ark CLI 配置 OpenHarmony 开发环境、构建 ETS Runtime、编译和运行 JS/TS、执行 PGO/AOT/JIT、调试及查看日志。用户提到 ark 命令、ark.toml，或要求用 ark 构建、运行用例、切换环境、同步仓库、清理产物时使用。ArkSteed 编译器内部开发另配合 arksteed；SSH 远端构建另配合 ets-runtime-remote-build。
+description: 使用 ark CLI 配置 OpenHarmony 开发环境、构建 ETS Runtime、编译和运行 JS/TS、执行 PGO/AOT/JIT、调试及查看日志。用户提到 ark 命令、ark.toml，或要求用 ark 构建、运行用例、切换环境、同步仓库、清理产物时使用。运行时与 ArkSteed 编译器内部开发另配合 ets-runtime；SSH 远端构建另配合 ets-runtime-remote-build。
 ---
 
 # ark-cli

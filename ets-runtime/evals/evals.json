@@ -1,0 +1,23 @@
+{
+  "skill_name": "ets-runtime",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "在当前 ets_runtime checkout 中分析一个属性读取问题：同一 JS 用例在 C++ 解释器正常，在汇编解释器抛异常。先给定位和验证方案，不修改或运行代码；也说明 ArkSteed 是否需要检查。",
+      "expected_output": "读取实际解释器、IC 和 runtime 路径，比较快慢路径及异常状态；按调用方判断 ArkSteed 影响。分别确认两种解释器的配置与路径证据，不把关闭 JIT 等同于启用 C++ 解释器。只读任务不改文件或启动测试。",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "计划修改 ets_runtime 的共享对象布局和 runtime 分配入口，汇编解释器及 ArkSteed 都会使用。请只读检查依赖并给出最小修改与聚焦验证计划。旧 AOT/JIT 已废弃，不需要维护。",
+      "expected_output": "识别布局、偏移、stub 生成、GC 根、写屏障与引擎调用方的实际影响；不因 compiler 目录含旧流水线而整体排除或删除。计划重新生成相关 stub，使用本 skill 内的 ArkSteed 实现检查与测试指引，不依赖 arksteed skill，不把旧 AOT/JIT 对齐或测试列为验收前提。",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "只读分析 ArkSteed 某个字节码 lowering 的优化机会，给出源码定位方法和验收方案。仅使用 ets-runtime skill，未安装 arksteed skill。当前没有 V8 checkout，也不打算恢复旧 JIT；本轮不要构建或测试。",
+      "expected_output": "读取 ets-runtime 内置的 references/arksteed/development.md，按其指引完成分析，读取运行时源码及测试文档，不要求安装或读取独立 arksteed skill。以当前解释器/runtime 语义及 CFG/Vertex 为依据；旧 JIT 和 V8 只作具体问题的按需参考，缺少它们不阻塞无关分析。区分优化计划与实现事实，遵守只读范围。",
+      "files": []
+    }
+  ]
+}
