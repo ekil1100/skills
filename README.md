@@ -72,7 +72,7 @@ npx skills add https://github.com/ekil1100/skills --skill ets-runtime -y -g
 
 例如：“修复属性读取在 C++ 解释器与汇编解释器中的差异，并核对 ArkSteed 调用方。”
 
-**ets-runtime-remote-build** - 在 SSH 主机 `work` 对齐精确提交、自动 stash 并按 Git 文件清单镜像源码，执行构建或测试，支持 ARM64/QEMU 环境检查；默认跳过 `ark sync`。
+**ets-runtime-remote-build** - 在 SSH 主机 `work` 切到同名分支、应用 Git 补丁并执行构建或测试。进程退出时自动释放锁，支持 ARM64/QEMU 环境检查。
 
 ```shell
 npx skills add https://github.com/ekil1100/skills --skill ets-runtime-remote-build -y -g

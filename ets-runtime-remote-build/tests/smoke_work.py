@@ -74,7 +74,12 @@ def remote_action(request):
         return setup(root, remote=True)
     check(request['action'] == 'verify', 'Unknown smoke action.')
     check(git(root, 'rev-parse', 'HEAD') == request['head'], 'Remote baseline changed.')
+    check(git(root, 'branch', '--show-current') == 'smoke/patch', 'Unexpected branch.')
+    binary = root / 'tool.bin'
+    check(binary.read_bytes() == bytes(range(256)) and binary.stat().st_mode & 0o100,
+          'Unexpected executable patch contents or mode.')
     for name, content in {
+        'local-commit.txt': 'unpublished\n',
         'source.txt': 'local updated source\n',
         'space and\nnewline.txt': 'new source\n',
         'staged-new.txt': 'staged source\n',
@@ -135,6 +140,13 @@ def smoke():
     distant = remote('setup', relative)
     print('Remote fixture: ' + distant['root'], flush=True)
     check(local['head'] == distant['head'], 'Fixture commit IDs differ; no source will be synced.')
+    git(root, 'switch', '-c', 'smoke/patch')
+    put(root, 'local-commit.txt', 'unpublished\n')
+    git(root, 'add', 'local-commit.txt')
+    git(root, 'commit', '-m', 'Local smoke commit')
+    binary = root / 'tool.bin'
+    binary.write_bytes(bytes(range(256)))
+    binary.chmod(0o755)
     put(root, 'source.txt', 'local updated source\n')
     put(root, 'space and\nnewline.txt', 'new source\n')
     put(root, 'staged-new.txt', 'staged source\n')
@@ -150,19 +162,11 @@ def smoke():
     check(len(sessions) == 1, 'Missing session path.')
     session = Path(sessions[0])
     state = json.loads((session / 'run.json').read_text())
-    # Review this deterministic fixture's exact transfer/delete set, not just counts.
-    reviewed = {}
-    for row in state['preview'].splitlines():
-        fields = row.split('|', 1)
-        check(len(fields) == 2, 'Unexpected rsync preview record: ' + repr(row))
-        item, name = fields
-        check(name not in reviewed, 'Duplicate preview path: ' + repr(name))
-        reviewed[name] = item
-    check(set(reviewed) == {'source.txt', 'space and\\#012newline.txt', 'staged-new.txt',
-                            'staged-delete.txt', 'unstaged-delete.txt'},
-          'Unexpected fixture preview: ' + repr(reviewed))
-    check({name for name, item in reviewed.items() if item.startswith('*deleting')}
-          == {'staged-delete.txt', 'unstaged-delete.txt'}, 'Unexpected deletion set.')
+    reviewed = {json.loads(name): kind for kind, name in
+                (row.split('\t', 1) for row in state['preview'].splitlines())}
+    check(reviewed == {'source.txt': 'M', 'space and\nnewline.txt': 'A', 'staged-new.txt': 'A',
+                       'local-commit.txt': 'A', 'tool.bin': 'A', 'staged-delete.txt': 'D',
+                       'unstaged-delete.txt': 'D'}, 'Unexpected fixture preview: ' + repr(reviewed))
     check(state['discards'][0]['phase'] == 'completed', 'Discard was not recorded.')
     print('Reviewed expected source changes and two deletions.', flush=True)
     invoke(runner, 'apply', '--session', str(session))
@@ -172,7 +176,7 @@ def smoke():
            'printf "Remote smoke command succeeded.\\n"')
     invoke(runner, 'run', '--session', str(session), '--command', 'exit 7', expected=7)
     final = json.loads((session / 'run.json').read_text())
-    check(final['phase'] == 'applied', 'Command failure invalidated the source mirror.')
+    check(final['phase'] == 'applied', 'Command failure invalidated the applied patch.')
     check([entry['exit_code'] for entry in final['commands']] == [0, 7], 'Wrong command results.')
     check(final['ark_sync'] == 'skipped', 'Unexpected automatic dependency sync.')
     verification = remote('verify', relative, head=local['head'], existing_stashes=distant['existing_stashes'],

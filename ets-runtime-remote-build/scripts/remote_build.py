@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Prepare, review, apply and run against the fixed SSH host work."""
 import argparse
+import base64
+import hashlib
 from contextlib import contextmanager
 import fcntl
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -11,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 
@@ -24,35 +28,33 @@ def save(directory, state):
     ops.save_run(directory, state)
 
 
-def refs(root, head):
-    result = []
-    remotes = ops.decode(ops.git(root, 'remote')).splitlines()
-    records = ops.git(root, 'for-each-ref', '--format=%(refname) %(symref)',
-                      '--points-at', head, 'refs/remotes/').splitlines()
-    for record in records:
-        ref, symbolic = ops.decode(record).split(' ', 1)
-        if symbolic:
-            continue
-        for remote in remotes:
-            specs = ops.decode(ops.git(root, 'config', '--get-all', f'remote.{remote}.fetch',
-                                       allowed=(0, 1))).splitlines()
-            for spec in specs:
-                spec = spec.removeprefix('+')
-                if ':' not in spec or spec.startswith('^'):
-                    continue
-                source, target = spec.split(':', 1)
-                branch = None
-                if target.count('*') == 1 and source.count('*') == 1:
-                    prefix, suffix = target.split('*')
-                    if ref.startswith(prefix) and ref.endswith(suffix):
-                        middle = ref[len(prefix):len(ref) - len(suffix) if suffix else None]
-                        branch = source.replace('*', middle)
-                elif target == ref:
-                    branch = source
-                if branch and branch.startswith('refs/heads/'):
-                    result.append({'branch': branch, 'url': ops.decode(
-                        ops.git(root, 'remote', 'get-url', remote)).strip()})
-    return result
+def patch_base(root, local, original, remote):
+    tip = original['branch_tip']
+    head = local['head']
+    if tip:
+        if tip != head and subprocess.run(['git', 'cat-file', '-e', tip + '^{commit}'], cwd=root,
+                                          stderr=subprocess.DEVNULL).returncode:
+            raise RuntimeError('Remote branch tip is unavailable in the local repository.')
+        return tip
+    current = original['info']['head']
+    if current == head:
+        return head
+    if not subprocess.run(['git', 'merge-base', '--is-ancestor', current, head], cwd=root,
+                          stderr=subprocess.DEVNULL).returncode:
+        return remote.request('shared_base', candidates=[head, current])['base']
+    # The remote can be on an unpublished sibling branch. Discover a common
+    # ancestor by object ID without publishing commits or moving either ref.
+    with subprocess.Popen(['git', 'rev-list', head], cwd=root, stdout=subprocess.PIPE) as walk:
+        try:
+            while batch := list(islice(walk.stdout, 1024)):
+                result = remote.request('shared_base', candidates=[line.decode().strip() for line in batch])
+                if result['base']:
+                    return result['base']
+        finally:
+            walk.stdout.close()
+        if walk.wait():
+            raise RuntimeError('Failed to read the local commit history.')
+    raise RuntimeError('No shared commit for the named branch.')
 
 
 def repository_root(value):
@@ -67,8 +69,6 @@ def local_root(value):
     root, relative = repository_root(value)
     if root.name != 'ets_runtime' or root.resolve() != root:
         raise RuntimeError('Expected a non-symlink ets_runtime repository under HOME.')
-    ops.validate_index(root)
-    ops.check_rsync()
     return root, relative
 
 
@@ -76,133 +76,126 @@ class Remote:
     def __init__(self, directory, state):
         self.directory = directory
         self.state = state
-        self.uncertain = False
-        self.token = uuid.uuid4().hex
+        self.token = None
 
-    def request(self, action, **kwargs):
+    @contextmanager
+    def _connection(self, action, kwargs, target):
         request = {'action': action,
                    'relative': self.state.get('remote_relative', self.state['relative']),
                    'token': self.token, 'run_id': self.state['run_id'],
                    'baseline': self.state['local']['head'], **kwargs}
-        # Send the versioned worker directly, without generating or installing scripts.
+        # One JSON line leaves the owner channel open as a lifetime pipe.
+        data = (json.dumps(request, ensure_ascii=True) + '\n').encode()
         inner = 'exec python3 -c ' + shlex.quote(WORKER.read_text())
         argv = ['ssh', HOST, 'bash -lc ' + shlex.quote(inner)]
-        data = json.dumps(request, ensure_ascii=True).encode()
-        target = self.directory / 'logs' / 'remote.log'
-        if action == 'run':
-            target = self.directory / 'commands' / f'{kwargs["number"]:04d}' / 'logs' / 'command.log'
-        capture_errors = []
+        errors = []
         with target.open('ab', buffering=0) as log:
             process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE)
+
             def drain():
                 try:
-                    while True:
-                        chunk = process.stderr.read1(8192)
-                        if not chunk:
-                            break
-                        if not capture_errors:
+                    while chunk := process.stderr.read1(8192):
+                        if not errors:
                             try:
                                 ops.write_all(log, chunk)
                             except OSError as exc:
-                                capture_errors.append('Local remote-output log write failed: ' + str(exc))
-                        try:
-                            sys.stderr.buffer.write(chunk)
-                            sys.stderr.buffer.flush()
-                        except (BrokenPipeError, OSError):
-                            pass
+                                errors.append('Local remote-output log write failed: ' + str(exc))
+                        ops.display_output(sys.stderr.buffer, chunk)
                 except Exception as exc:
-                    capture_errors.append('Remote output capture failed: ' + str(exc))
+                    errors.append('Remote output capture failed: ' + str(exc))
+
             thread = threading.Thread(target=drain, daemon=True)
             thread.start()
             try:
                 process.stdin.write(data)
-                process.stdin.close()
-                output = process.stdout.read()
-                code = process.wait()
-                thread.join()
+                process.stdin.flush()
+                yield process, errors
             except BaseException:
-                self.uncertain = True
-                process.terminate()
-                process.wait()
-                thread.join()
+                if process.poll() is None:
+                    process.terminate()
                 raise
             finally:
+                try:
+                    process.stdin.close()
+                except BrokenPipeError:
+                    pass
+                process.wait()
+                thread.join()
                 process.stdout.close()
                 process.stderr.close()
-        if code == 255 or (code and action == 'run'):
-            self.uncertain = True
+
+    @staticmethod
+    def _response(action, output, code, target):
         if code:
             raise RuntimeError(f'Remote {action} failed ({code}); see {target}')
         try:
-            response = json.loads(output)
+            return json.loads(output)
         except (ValueError, UnicodeError):
-            self.uncertain = True
             raise RuntimeError('Invalid remote response; inspect the remote task before retrying.')
-        if capture_errors:
-            if action == 'run':
-                response['recording_error'] = '; '.join(
-                    [response['recording_error']] + capture_errors
-                    if response.get('recording_error') else capture_errors)
-            else:
-                raise RuntimeError('; '.join(capture_errors))
+
+    def request(self, action, **kwargs):
+        target = self.directory / 'logs' / 'remote.log'
+        if action == 'run':
+            target = self.directory / 'commands' / f'{kwargs["number"]:04d}' / 'logs' / 'command.log'
+        with self._connection(action, kwargs, target) as (process, errors):
+            process.stdin.close()
+            output = process.stdout.read()
+            code = process.wait()
+        response = self._response(action, output, code, target)
+        if errors:
+            if action != 'run':
+                raise RuntimeError('; '.join(errors))
+            if response.get('recording_error'):
+                errors.insert(0, response['recording_error'])
+            response['recording_error'] = '; '.join(errors)
         return response
 
     @contextmanager
     def locked(self):
-        acquired = False
-        try:
-            location = self.request('lock')
-            acquired = True
-            self.state['remote_root'] = location['root']
-            self.state['remote_lock'] = location['lock']
-            self.state['remote_history'] = location['remote_history']
-            self.state['lock_token'] = self.token
+        self.token = uuid.uuid4().hex
+        target = self.directory / 'logs' / 'remote.log'
+        with self._connection('lock', {}, target) as (owner, errors):
+            line = owner.stdout.readline()
+            location = self._response('lock', line, 0 if line else owner.wait(), target)
+            self.state.update(remote_root=location['root'], remote_lock=location['lock'],
+                              remote_history=location['remote_history'], lock_token=self.token)
             save(self.directory, self.state)
             yield self
-        except BaseException as exc:
-            if isinstance(exc, KeyboardInterrupt) or self.state['phase'] in ('applying', 'running'):
-                self.uncertain = True
-            raise
-        finally:
-            if acquired and not self.uncertain:
-                self.request('unlock')
-            elif acquired:
-                print('Remote task state is uncertain; lock retained: ' + self.state['remote_lock'],
-                      file=sys.stderr)
+        if owner.returncode:
+            raise RuntimeError(f'Remote lock owner exited with status {owner.returncode}; see {target}')
+        if errors:
+            raise RuntimeError('; '.join(errors))
 
 
-def write_list(directory, names):
-    path = directory / 'files.nul'
-    path.write_bytes(b''.join(os.fsencode(n) + b'\0' for n in names))
-    return path
+def build_patch(root, directory, base):
+    # Copy the real index so staged changes, stat cache and forced additions
+    # carry over. Stage only changed worktree paths in this private index.
+    index = Path(ops.decode(ops.git(root, 'rev-parse', '--git-path', 'index')).strip())
+    with tempfile.TemporaryDirectory(dir=directory) as scratch:
+        temporary = Path(scratch) / 'index'
+        shutil.copyfile(root / index, temporary)
+        env = dict(os.environ, GIT_INDEX_FILE=str(temporary))
 
+        def git(*args, data=None):
+            return ops.git(root, *ops.STAT_OPTIONS, *args, data=data, env=env)
 
-def mirror(directory, state, dry=True):
-    listing = directory / 'files.nul'
-    expected = b''.join(os.fsencode(n) + b'\0' for n in state['local']['paths'])
-    if listing.read_bytes() != expected:
-        raise RuntimeError('Reviewed file list changed.')
-    argv = ['rsync', '-lpc', '--protect-args', '--itemize-changes',
-            '--out-format=%i|%n%L', '--from0', '--files-from=' + str(listing),
-            '--delete-missing-args']
-    if dry:
-        argv.append('--dry-run')
-    for name in sorted(ops.PROTECTED):
-        argv.extend(['--exclude=/' + name, '--exclude=/' + name + '/***'])
-    argv.extend(['--', state['root'] + '/', HOST + ':' + state['remote_root'] + '/'])
-    label = ('preview-' if dry else 'apply-') + uuid.uuid4().hex[:8]
-    output_path = directory / 'logs' / (label + '.stdout.log')
-    error_path = directory / 'logs' / (label + '.stderr.log')
-    # Both streams have durable file descriptors before rsync starts, including on interruption.
-    with output_path.open('xb') as output, error_path.open('xb') as errors:
-        result = subprocess.run(argv, stdout=output, stderr=errors)
-    error = error_path.read_bytes()
-    if error:
-        sys.stderr.buffer.write(error)
-    if result.returncode:
-        raise RuntimeError(f'Rsync failed ({result.returncode}); see {error_path}')
-    return ops.decode(output_path.read_bytes())
+        _, unstaged, untracked = ops.changed_paths(root)
+        names = sorted(set(unstaged + untracked))
+        if names:
+            git('--literal-pathspecs', 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul',
+                data=b''.join(os.fsencode(n) + b'\0' for n in names))
+        diff = ['diff', '--cached', '--no-renames', '--no-ext-diff', '--no-textconv']
+        patch = git(*diff, '--binary', '--full-index', '--no-color', '--src-prefix=a/',
+                    '--dst-prefix=b/', base, *ops.SOURCE)
+        records = ops.split_paths(git(*diff, '--name-status', '-z', base, *ops.SOURCE))
+        changes = list(zip(records[::2], records[1::2]))
+        target_index = ops.index_digest(root, base, env)
+    (directory / 'source.patch').write_bytes(patch)
+    metadata = {'paths': [name for _, name in changes], 'sha256': hashlib.sha256(patch).hexdigest(),
+                'target_index': target_index}
+    preview = ''.join(kind + '\t' + json.dumps(name) + '\n' for kind, name in changes)
+    return metadata, preview
 
 
 def unchanged(root, expected):
@@ -211,9 +204,9 @@ def unchanged(root, expected):
 
 
 def remote_snapshot(remote, state, check_ignored=True):
-    result = remote.request('snapshot', paths=state['local']['paths'], check_ignored=check_ignored)
-    if result['head'] != state['local']['head']:
-        raise RuntimeError('Remote HEAD no longer matches the local baseline.')
+    result = remote.request('snapshot', paths=state['patch']['paths'], check_ignored=check_ignored)
+    if any(result[key] != state['aligned'][key] for key in ('head', 'branch')):
+        raise RuntimeError('Remote HEAD no longer matches the reviewed branch and commit.')
     return result
 
 
@@ -230,25 +223,26 @@ def prepare(args):
     save(directory, state)
     try:
         local_root(root)
+        ops.validate_tree(root, baseline['head'])
         state['local'] = ops.snapshot(root)
+        if not state['local']['branch']:
+            raise RuntimeError('Prepare requires a named local branch.')
         save(directory, state)
         with Remote(directory, state).locked() as remote:
-            state['original'] = remote.request('inspect')
+            branch = state['local']['branch']
+            original = remote.request('inspect', branch=branch)
+            state['original'] = original
             save(directory, state)
+            base = patch_base(root, state['local'], original, remote)
             state['discards'].append(remote.request('discard'))
             save(directory, state)
-            state['aligned'] = remote.request('align', head=state['local']['head'],
-                                              refs=refs(root, state['local']['head']))
-            save(directory, state)
+            state['aligned'] = remote.request('align', branch=branch, base=base,
+                                              existing_tip=original['branch_tip'])
+            state['patch'], state['preview'] = build_patch(root, directory, state['aligned']['head'])
             unchanged(root, state['local'])
             state['remote_before'] = remote_snapshot(remote, state)
             if state['remote_before']['status']:
                 raise RuntimeError('Remote worktree changed after alignment; prepare again.')
-            write_list(directory, state['local']['paths'])
-            state['preview'] = mirror(directory, state)
-            unchanged(root, state['local'])
-            if remote_snapshot(remote, state) != state['remote_before']:
-                raise RuntimeError('Remote source changed during preview; prepare again.')
             (directory / 'preview.txt').write_text(state['preview'], errors='surrogateescape')
             state['phase'] = 'prepared'
             save(directory, state)
@@ -257,7 +251,7 @@ def prepare(args):
     except BaseException as exc:
         state.update(phase='failed', error=str(exc) or 'Interrupted', ended_at=ops.timestamp())
         save(directory, state)
-        (directory / 'files.nul').unlink(missing_ok=True)
+        (directory / 'source.patch').unlink(missing_ok=True)
         raise
 
 
@@ -266,34 +260,23 @@ def apply(directory, state, remote):
         raise RuntimeError('Apply requires a prepared, reviewed session.')
     root, _ = local_root(state['root'])
     unchanged(root, state['local'])
+    patch = (directory / 'source.patch').read_bytes()
+    if (hashlib.sha256(patch).hexdigest() != state['patch']['sha256'] or
+            (directory / 'preview.txt').read_bytes() != state['preview'].encode()):
+        raise RuntimeError('Reviewed patch or preview changed; prepare and review again.')
     if remote_snapshot(remote, state) != state['remote_before']:
         raise RuntimeError('Remote source changed after review; prepare and review again.')
-    if mirror(directory, state) != state['preview']:
-        raise RuntimeError('Rsync preview changed after review; prepare and review again.')
-    unchanged(root, state['local'])
-    if remote_snapshot(remote, state) != state['remote_before']:
-        raise RuntimeError('Remote source changed during recheck; prepare and review again.')
     state['phase'] = 'applying'
     save(directory, state)
-    output = mirror(directory, state, dry=False)
-    print(output or 'No source differences.')
+    state['remote_applied'] = remote.request('patch', paths=state['patch']['paths'],
+                                            expected=state['remote_before'],
+                                            target_index=state['patch']['target_index'],
+                                            patch=base64.b64encode(patch).decode('ascii'))
     unchanged(root, state['local'])
-    # Already-reviewed source may itself be ignored by the remote baseline index
-    # (for example local git add -f). Protect old ignored files before writing;
-    # after writing, enforce exact reviewed content instead.
-    after = remote_snapshot(remote, state, check_ignored=False)
-    if after['files'] != state['local']['files']:
-        raise RuntimeError('Remote file contents or permissions do not match local source.')
-    if mirror(directory, state):
-        raise RuntimeError('Source differences remain after apply; build is blocked.')
-    unchanged(root, state['local'])
-    if remote_snapshot(remote, state, check_ignored=False) != after:
-        raise RuntimeError('Remote source changed during verification.')
-    state['remote_applied'] = after
     state['phase'] = 'applied'
     save(directory, state)
-    (directory / 'files.nul').unlink(missing_ok=True)
-    print('Source mirror verified. Build/test commands may now run.')
+    (directory / 'source.patch').unlink(missing_ok=True)
+    print('Git patch verified. Build/test commands may now run.')
 
 
 def run(directory, state, remote, args):
@@ -347,6 +330,8 @@ def existing(args):
         state = json.loads((directory / 'run.json').read_text())
         if state.get('version') != 2 or state.get('kind') != 'remote-session':
             raise RuntimeError('Unsupported session format; archive old sessions and prepare a new run.')
+        if state['phase'] in ('prepared', 'applied') and 'patch' not in state:
+            raise RuntimeError('This session predates patch synchronization; prepare a new run.')
         try:
             expected_phase = 'prepared' if args.action == 'apply' else 'applied'
             if state['phase'] != expected_phase:
@@ -361,7 +346,7 @@ def existing(args):
         except BaseException as exc:
             state.update(phase='failed', error=str(exc) or 'Interrupted', ended_at=ops.timestamp())
             save(directory, state)
-            (directory / 'files.nul').unlink(missing_ok=True)
+            (directory / 'source.patch').unlink(missing_ok=True)
             raise
 
 
@@ -410,7 +395,7 @@ def archive_history():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest='action', required=True)
-    prepare_help = ('Directly discard remote source changes (no stash), align the commit, '
+    prepare_help = ('Directly discard remote source changes (no stash), switch branches, '
                     'and produce a reviewable preview')
     prep = subs.add_parser('prepare', help=prepare_help, description=prepare_help)
     prep.add_argument('--repo', required=True)

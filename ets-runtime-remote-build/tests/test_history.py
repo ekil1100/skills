@@ -30,7 +30,14 @@ class HistoryFailureTests(unittest.TestCase):
         self.display = SimpleNamespace(buffer=io.BytesIO())
 
     def execute(self, text='printf "output\\n"; true'):
-        with mock.patch.object(ops.sys, 'stderr', self.display):
+        popen = subprocess.Popen
+
+        def isolated_shell(args, **kwargs):
+            self.assertEqual(args[:2], ['bash', '-lc'])
+            return popen(['bash', '--noprofile', *args[1:]], **kwargs)
+
+        with mock.patch.object(ops.subprocess, 'Popen', side_effect=isolated_shell), \
+             mock.patch.object(ops.sys, 'stderr', self.display):
             return ops.execute_recorded(self.root, self.directory, text, {'version': 2})
 
     def check_interrupt_cleanup(self, *, ignore_term=False, leader_exits=False, blocked_display=False):
@@ -169,7 +176,15 @@ class HistoryFailureTests(unittest.TestCase):
             result = remote.request('run', number=1)
         self.assertEqual(result['exit_code'], 0)
         self.assertIn('Injected local log failure', result['recording_error'])
-        self.assertFalse(remote.uncertain)
+
+    def test_pre_patch_history_is_preserved_and_requires_new_prepare(self):
+        self.directory.mkdir()
+        manifest = self.directory / 'run.json'
+        original = json.dumps({'version': 2, 'kind': 'remote-session', 'phase': 'prepared'})
+        manifest.write_text(original)
+        with self.assertRaisesRegex(RuntimeError, 'predates patch synchronization'):
+            build.existing(SimpleNamespace(session=self.directory, action='apply'))
+        self.assertEqual(manifest.read_text(), original)
 
     def request(self):
         return {'relative': 'fixture/ets_runtime', 'run_id': 'fixed-run', 'baseline': 'aaa',
@@ -182,23 +197,23 @@ class HistoryFailureTests(unittest.TestCase):
         history.symlink_to(target)
         with mock.patch.object(ops, 'remote_history', return_value=history):
             with self.assertRaisesRegex(RuntimeError, 'private owned directory'):
-                ops.dispatch(self.request())
+                ops.dispatch(self.request(), self.root)
         self.assertEqual(list(target.iterdir()), [])
         history.unlink()
         history.mkdir(mode=0o755)
         with mock.patch.object(ops, 'remote_history', return_value=history):
             with self.assertRaisesRegex(RuntimeError, 'private owned directory'):
-                ops.dispatch(self.request())
+                ops.dispatch(self.request(), self.root)
 
     def test_remote_history_rejects_different_baseline_without_overwrite(self):
         history = self.root / 'history'
         with mock.patch.object(ops, 'remote_history', return_value=history), \
              mock.patch.object(ops, 'worker', return_value={}), \
              mock.patch.object(ops.sys, 'stderr', self.display):
-            ops.dispatch(self.request())
+            ops.dispatch(self.request(), self.root)
             original = (history / 'run.json').read_bytes()
             with self.assertRaisesRegex(RuntimeError, 'identity does not match'):
-                ops.dispatch(dict(self.request(), baseline='different'))
+                ops.dispatch(dict(self.request(), baseline='different'), self.root)
             self.assertEqual((history / 'run.json').read_bytes(), original)
 
 

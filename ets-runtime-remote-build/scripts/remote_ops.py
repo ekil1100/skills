@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Fixed remote worker; also imported locally for identical safety checks."""
+import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +15,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -240,8 +244,8 @@ def execute_recorded(root, directory, text, metadata, qemu=False):
     return record
 
 
-def command(argv, cwd=None, data=None, allowed=(0,)):
-    result = subprocess.run(argv, cwd=cwd, input=data, stdout=subprocess.PIPE,
+def command(argv, cwd=None, data=None, allowed=(0,), env=None):
+    result = subprocess.run(argv, cwd=cwd, env=env, input=data, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE)
     if result.returncode not in allowed:
         raise RuntimeError(f"Command failed ({result.returncode}): {argv!r}\n"
@@ -249,8 +253,8 @@ def command(argv, cwd=None, data=None, allowed=(0,)):
     return result.stdout
 
 
-def git(root, *args, data=None, allowed=(0,)):
-    return command(['git', *args], root, data, allowed)
+def git(root, *args, data=None, allowed=(0,), env=None):
+    return command(['git', *args], root, data, allowed, env)
 
 
 def decode(data):
@@ -274,32 +278,65 @@ def protected(name):
 
 
 def validate_index(root):
-    flags = git(root, 'ls-files', '-v', '-z').split(b'\0')
-    if any(r and (r[:1] == b'S' or r[:1].islower()) for r in flags):
-        raise RuntimeError('Sparse checkout and assume-unchanged entries are not supported.')
-    if git(root, 'ls-files', '--unmerged', '-z'):
-        raise RuntimeError('Unmerged index entries are not supported.')
-    if any(r.startswith(b'160000 ') for r in git(root, 'ls-files', '--stage', '-z').split(b'\0')):
+    for row in git(root, 'ls-files', '-v', '--stage', '-z').split(b'\0'):
+        if not row:
+            continue
+        flag, mode, _, stage = row.split(b'\t', 1)[0].split()
+        if flag == b'S' or flag.islower():
+            raise RuntimeError('Sparse checkout and assume-unchanged entries are not supported.')
+        if stage != b'0':
+            raise RuntimeError('Unmerged index entries are not supported.')
+        if mode == b'160000':
+            raise RuntimeError('Submodules are not supported.')
+
+
+# Let Git scan index metadata, and read file contents only for source deltas.
+SOURCE = ['--', '.', *(':(top,exclude,literal)' + name for name in sorted(PROTECTED))]
+STAT_OPTIONS = ['-c', 'core.trustctime=true', '-c', 'core.checkStat=default',
+                '-c', 'core.fsmonitor=false', '-c', 'core.fileMode=true', '-c', 'core.ignoreStat=false']
+
+
+def split_paths(data):
+    return [decode(path) for path in data.split(b'\0') if path]
+
+
+def validate_tree(root, head):
+    # Index validation covers gitlinks still present. Look for gitlinks removed
+    # or replaced since this base without enumerating the entire commit tree.
+    delta = git(root, 'diff', '--cached', '--raw', '--no-renames', '--ignore-submodules=none', '-z', head)
+    if any(row.startswith(b':160000 ') for row in delta.split(b'\0')[::2]):
         raise RuntimeError('Submodules are not supported.')
 
 
-def check_rsync():
-    # New rsync releases list --secluded-args in help but still accept --protect-args.
-    command(['rsync', '--from0', '--delete-missing-args', '--protect-args', '--version'])
+def index_digest(root, base='HEAD', env=None):
+    delta = git(root, 'diff', '--cached', '--raw', '--no-abbrev', '--no-renames',
+                '-O/dev/null', '-z', base, *SOURCE, env=env)
+    return hashlib.sha256(delta).hexdigest()
 
 
-def paths(root, head):
-    tree = git(root, 'ls-tree', '-r', '-z', head)
-    index = git(root, 'ls-files', '--stage', '-z')
-    for record in tree.split(b'\0') + index.split(b'\0'):
-        if record and record.startswith(b'160000 '):
-            raise RuntimeError('Submodules are not supported.')
-    if git(root, 'ls-files', '--unmerged', '-z'):
-        raise RuntimeError('Unmerged index entries are not supported.')
-    baseline = git(root, 'ls-tree', '-r', '--name-only', '-z', head)
-    current = git(root, 'ls-files', '--cached', '--others', '--exclude-standard', '-z')
-    return [decode(p) for p in sorted(set((baseline + current).split(b'\0')) - {b''})
-            if not protected(decode(p))]
+def changed_paths(root):
+    staged = git(root, 'diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD', *SOURCE)
+    unstaged = git(root, *STAT_OPTIONS, 'diff', '--name-only', '--no-renames', '-z', *SOURCE)
+    untracked = git(root, 'ls-files', '--others', '--exclude-standard', '-z', *SOURCE)
+    return split_paths(staged), split_paths(unstaged), split_paths(untracked)
+
+
+def check_relaxed_stat_cache(root):
+    trust_ctime = git(root, 'config', '--bool', '--get', 'core.trustctime', allowed=(0, 1)).strip()
+    check_stat = git(root, 'config', '--get', 'core.checkStat', allowed=(0, 1)).strip().lower()
+    if trust_ctime != b'false' and check_stat != b'minimal':
+        return
+    # A checkout explicitly configured to ignore stat changes needs an uncached
+    # comparison. Reuse its blob IDs in a private index with no cached stats.
+    with tempfile.TemporaryDirectory() as scratch:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / 'index'))
+        entries = git(root, 'ls-files', '--stage', '-z')
+        git(root, 'update-index', '-z', '--index-info', data=entries, env=env)
+        actual = git(root, *STAT_OPTIONS, 'diff', '--name-only', '--no-renames', '-z', *SOURCE, env=env)
+    ordinary = git(root, 'diff', '--name-only', '--no-renames', '-z', *SOURCE)
+    hidden = set(split_paths(actual)) - set(split_paths(ordinary))
+    if hidden:
+        raise RuntimeError(f'Git did not report changed tracked content: {sorted(hidden)!r}')
 
 
 def fingerprint(root, names):
@@ -325,18 +362,18 @@ def fingerprint(root, names):
 
 
 def source_status(root):
-    return git(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all',
-               '--', '.', *(':(top,exclude)' + name for name in sorted(PROTECTED)))
+    return git(root, *STAT_OPTIONS, 'status', '--porcelain=v1', '-z', '--untracked-files=all', *SOURCE)
 
 
-def snapshot(root, names=None):
+def snapshot(root, names=()):
     validate_index(root)
-    head = decode(git(root, 'rev-parse', 'HEAD')).strip()
-    if names is None:
-        names = paths(root, head)
-    return {'head': head, 'paths': names, 'files': fingerprint(root, names),
-            'status': decode(source_status(root)),
-            'index': hashlib.sha256(git(root, 'ls-files', '--stage', '-z')).hexdigest()}
+    staged, unstaged, untracked = changed_paths(root)
+    check_relaxed_stat_cache(root)
+    names = sorted(set(names).union(staged, unstaged, untracked))
+    return {'head': decode(git(root, 'rev-parse', 'HEAD')).strip(),
+            'branch': decode(git(root, 'branch', '--show-current')).strip(),
+            'paths': names, 'files': fingerprint(root, names),
+            'status': decode(source_status(root)), 'index': index_digest(root)}
 
 
 def info(root):
@@ -345,67 +382,16 @@ def info(root):
             'status': decode(git(root, 'status', '--short', '--untracked-files=all'))}
 
 
-def check_hidden_changes(root):
-    # Git's stat/fsmonitor cache may call changed bytes clean. Hash supposedly
-    # unchanged files before discarding changes. hash-object applies the same
-    # clean/EOL filters as the index.
-    known = set(git(root, 'diff-files', '--name-only', '-z').split(b'\0'))
-    regular = []
-    for record in git(root, 'ls-files', '--stage', '-z').split(b'\0'):
-        if not record:
-            continue
-        metadata, raw_name = record.split(b'\t', 1)
-        mode, oid, _ = metadata.split()
-        if raw_name in known:
-            continue
-        name = decode(raw_name)
-        path = safe_path(root, name)
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            raise RuntimeError(f'Git did not report a missing tracked file: {name!r}')
-        if mode == b'120000' and stat.S_ISLNK(info.st_mode):
-            actual = git(root, 'hash-object', '--stdin', data=os.fsencode(os.readlink(path))).strip()
-            if actual != oid:
-                raise RuntimeError(f'Git did not report changed tracked content: {name!r}')
-        elif mode in (b'100644', b'100755') and stat.S_ISREG(info.st_mode):
-            regular.append((raw_name, oid))
-        else:
-            raise RuntimeError(f'Git did not report a tracked file type change: {name!r}')
-    if regular:
-        # --stdin-paths accepts Git C-quoted paths, including newline/non-UTF8 names.
-        listing = b''.join(b'"' + b''.join(
-            b'\\%03o' % byte if byte < 32 or byte > 126 or byte in (34, 92)
-            else bytes([byte]) for byte in name) + b'"\n' for name, _ in regular)
-        actual = git(root, 'hash-object', '--stdin-paths', data=listing).splitlines()
-        if len(actual) != len(regular):
-            raise RuntimeError('Failed to hash the full tracked file list.')
-        for (name, expected), digest in zip(regular, actual):
-            if digest != expected:
-                raise RuntimeError(f'Git did not report changed tracked content: {decode(name)!r}')
-
-
 def discard(root):
-    validate_index(root)
-    # Restore touches HEAD/index paths. Reject ignored replacements and unsafe
-    # file/directory transitions before any mutation, including protected paths.
-    tree = git(root, 'ls-tree', '-r', '-z', 'HEAD')
-    if any(r.startswith(b'160000 ') for r in tree.split(b'\0')):
-        raise RuntimeError('Submodules are not supported.')
-    tracked = git(root, 'ls-tree', '-r', '--name-only', '-z', 'HEAD')
-    tracked += git(root, 'ls-files', '--cached', '-z')
-    names = [decode(p) for p in sorted(set(tracked.split(b'\0')) - {b''})]
-    check_ignored(root, names)
-    check_hidden_changes(root)
+    validate_tree(root, 'HEAD')
     expected = snapshot(root)
     before = info(root)
-    untracked = [decode(p) for p in git(
-        root, 'ls-files', '--others', '--exclude-standard', '-z').split(b'\0')
-        if p and not protected(decode(p))]
-    restore = [name for name in names if not protected(name)]
+    staged, unstaged, untracked = changed_paths(root)
+    restore = sorted(set(staged + unstaged))
+    check_ignored(root, restore)
     result = {'before': before, 'phase': 'started',
               'tracked': restore, 'untracked': untracked,
-              'changed': bool(before['status'])}
+              'changed': bool(restore or untracked)}
     print('Discard remote changes: ' + json.dumps(result), file=sys.stderr, flush=True)
     try:
         if snapshot(root) != expected or info(root) != before:
@@ -447,10 +433,9 @@ def check_ignored(root, names):
     existing = [name for name in names if os.path.lexists(safe_path(root, name))]
     if existing:
         ignored = git(root, 'check-ignore', '--stdin', '-z',
-                      data=b''.join(os.fsencode(n) + b'\0' for n in existing), allowed=(0, 1))
+                      data=b''.join(b'./' + os.fsencode(n) + b'\0' for n in existing), allowed=(0, 1))
         if ignored:
             raise RuntimeError('Remote ignored destination conflict: ' + repr(decode(ignored)))
-    fingerprint(root, names)
 
 
 def dependencies(root):
@@ -482,58 +467,172 @@ def mapped_root(relative):
     return path
 
 
-def worker(request):
-    root = mapped_root(request['relative'])
-    lock = Path.home() / '.cache' / 'ets-runtime-remote-build' / (
-        hashlib.sha256(os.fsencode(str(root))).hexdigest() + '.lock')
+def switch_branch(root, request):
+    branch = request['branch']
+    git(root, 'check-ref-format', '--branch', branch)
+    ref = 'refs/heads/' + branch
+    tip = decode(git(root, 'show-ref', '--verify', '--hash', ref, allowed=(0, 128))).strip()
+    if tip != request['existing_tip']:
+        raise RuntimeError('Remote branch changed during preparation.')
+    base = request['base']
+    validate_tree(root, base)
+    if source_status(root):
+        raise RuntimeError('Remote changed during alignment; prepare again.')
+    if git(root, 'diff-tree', '--no-commit-id', '--name-only', '-r', '--no-renames', '-z',
+           'HEAD', base, '--', *(':(top,literal)' + name for name in sorted(PROTECTED))):
+        raise RuntimeError('Target commit changes protected metadata; alignment stopped.')
+    if not tip:
+        git(root, 'switch', '--no-overwrite-ignore', '--no-track', '-c', branch, base)
+    elif decode(git(root, 'branch', '--show-current')).strip() != branch:
+        git(root, 'switch', '--no-overwrite-ignore', '--no-guess', '--', branch)
+    aligned = info(root)
+    if aligned['head'] != base or aligned['branch'] != branch:
+        raise RuntimeError('Remote branch alignment failed.')
+    return aligned
+
+
+def lock_path(root):
+    return Path.home() / '.cache' / 'ets-runtime-remote-build' / (
+        hashlib.sha256(os.fsencode(str(root))).hexdigest() + '.flock')
+
+
+def check_legacy_idle(root):
+    # The old marker contains only a random token. A legacy worker can spend
+    # most of its time outside the checkout, including while waiting for Git.
+    checkout = os.fsencode(root)
+    checkout_key = checkout_id(root.relative_to(Path.home().resolve()).as_posix())
+    history = os.fsencode(f'/ark-runtime/runs/{checkout_key}/')
+    for process in Path('/proc').iterdir():
+        if not process.name.isdecimal() or int(process.name) == os.getpid():
+            continue
+        try:
+            if process.stat().st_uid != os.geteuid():
+                continue
+            cwd = os.readlink(process / 'cwd')
+            args = (process / 'cmdline').read_bytes().split(b'\0')
+            env = (process / 'environ').read_bytes().split(b'\0')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError as exc:
+            raise RuntimeError(f'Cannot establish idle legacy lock: {process}') from exc
+        # Old rsync --protect-args sends its destination over stdin. A
+        # receiver outside the checkout can still be about to write there.
+        rsync_server = os.path.basename(args[0]) == b'rsync' and b'--server' in args
+        legacy_worker = (len(args) > 2 and os.path.basename(args[0]).startswith(b'python')
+                         and args[1] == b'-c' and b'\n            lock.mkdir(mode=0o700)\n' in args[2])
+        if (Path(cwd).is_relative_to(root) or legacy_worker or rsync_server
+                or any(arg == checkout or arg.startswith(checkout + b'/') for arg in args)
+                or any(item.startswith(b'ARK_RUN_DIR=') and history in item for item in env)):
+            raise RuntimeError(f'Remote operation locked by a possible legacy task (PID {process.name}).')
+
+
+def migrate_legacy_lock(directory, root):
+    # Retire the old token before the final process check. A worker which
+    # already read it can finish, but subsequent legacy workers cannot enter.
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise RuntimeError(f'Unexpected legacy lock path: {directory}')
+    owner = directory / 'owner'
+    retiring = directory / 'legacy-owner'
+    try:
+        # Fence a legacy client interrupted between mkdir and write_text.
+        owner.mkdir(mode=0o700)
+    except FileExistsError:
+        kind = owner.lstat().st_mode
+        if stat.S_ISREG(kind):
+            check_legacy_idle(root)
+            owner.rename(retiring)
+            owner.mkdir(mode=0o700)
+        elif not stat.S_ISDIR(kind):
+            raise RuntimeError(f'Unexpected legacy lock marker: {owner}')
+    if retiring.exists():
+        check_legacy_idle(root)
+        retiring.unlink()
+
+
+def take_lock(fd, path):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise RuntimeError(f'Remote operation locked: {path}') from None
+
+
+@contextmanager
+def repository_lock(root, action, token):
+    directory = lock_path(root)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Keep both inodes permanently. Removing a flocked inode can admit two
+    # owners through different file descriptions under the same pathname.
+    transaction = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open('operation', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=transaction)
+        with os.fdopen(fd, 'r+b', buffering=0) as operation:
+            if action == 'lock':
+                take_lock(operation, directory)
+                take_lock(transaction, directory)
+                migrate_legacy_lock(directory.with_suffix('.lock'), root)
+                operation.truncate(0)
+                write_all(operation, token.encode())
+                operation.close()  # Admit requests while retaining the transaction flock.
+            else:
+                fcntl.flock(operation, fcntl.LOCK_EX)
+                if operation.read() != token.encode():
+                    raise RuntimeError('Remote operation lock is not owned by this invocation.')
+                # Admission is serialized with owner replacement by the operation
+                # flock. A matching token alone could belong to a dead owner.
+                try:
+                    fcntl.flock(transaction, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise RuntimeError('Remote lock owner disconnected.')
+            yield
+    finally:
+        os.close(transaction)
+
+
+def worker(request, root):
     action = request['action']
     if action == 'lock':
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            lock.mkdir(mode=0o700)
-        except FileExistsError:
-            raise RuntimeError(f'Remote operation locked; inspect running tasks before recovery: {lock}')
-        (lock / 'owner').write_text(request['token'])
-        return {'root': str(root), 'lock': str(lock)}
-    if not lock.is_dir() or (lock / 'owner').read_text() != request['token']:
-        raise RuntimeError('Remote operation lock is not owned by this invocation.')
-    if action == 'unlock':
-        (lock / 'owner').unlink()
-        lock.rmdir()
-        return {}
+        return {'root': str(root), 'lock': str(lock_path(root))}
     if action == 'inspect':
-        check_rsync()
-        return {'info': info(root), 'dependencies': dependencies(root)}
+        branch = request.get('branch')
+        tip = decode(git(root, 'show-ref', '--verify', '--hash', 'refs/heads/' + branch,
+                         allowed=(0, 128))).strip() if branch else ''
+        return {'info': info(root), 'dependencies': dependencies(root), 'branch_tip': tip}
     if action == 'discard':
         return discard(root)
+    if action == 'shared_base':
+        candidates = request['candidates']
+        objects = git(root, 'cat-file', '--batch-check=%(objectname) %(objecttype)',
+                      data=''.join(oid + '\n' for oid in candidates).encode()).splitlines()
+        return {'base': next((oid for oid, result in zip(candidates, objects)
+                              if result == (oid + ' commit').encode()), None)}
     if action == 'align':
-        validate_index(root)
-        head = request['head']
-        if decode(git(root, 'rev-parse', 'HEAD')).strip() != head:
-            urls = {}
-            for remote in decode(git(root, 'remote')).splitlines():
-                url = decode(git(root, 'remote', 'get-url', remote)).strip()
-                urls.setdefault(url, remote)
-            ref = next((r for r in request['refs'] if r['url'] in urls), None)
-            if ref is None:
-                raise RuntimeError('No matching shared branch with an identical configured remote URL.')
-            git(root, 'fetch', '--no-tags', '--', urls[ref['url']], ref['branch'])
-            git(root, 'cat-file', '-e', head + '^{commit}')
-            git(root, 'merge-base', '--is-ancestor', head, 'FETCH_HEAD')
-            if source_status(root):
-                raise RuntimeError('Remote changed during alignment; prepare again to discard and recheck.')
-            if git(root, 'diff-tree', '--no-commit-id', '--name-only', '-r',
-                   '--no-renames', '-z', 'HEAD', head, '--',
-                   *(':(top,literal)' + name for name in sorted(PROTECTED))):
-                raise RuntimeError('Target commit changes protected metadata; alignment stopped.')
-            git(root, 'switch', '--no-overwrite-ignore', '--detach', head)
-        if decode(git(root, 'rev-parse', 'HEAD')).strip() != head:
-            raise RuntimeError('Remote commit alignment failed.')
-        return info(root)
+        return switch_branch(root, request)
     if action == 'snapshot':
         if request.get('check_ignored', True):
             check_ignored(root, request['paths'])
         return snapshot(root, request['paths'])
+    if action == 'patch':
+        names = request['paths']
+        check_ignored(root, names)
+        if snapshot(root, names) != request['expected']:
+            raise RuntimeError('Remote source changed after review.')
+        patch = base64.b64decode(request['patch'], validate=True)
+        if patch:
+            stats = git(root, 'apply', '--numstat', '-z', '-', data=patch)
+            touched = [row.split('\t', 2)[2] for row in split_paths(stats)]
+            if set(touched) != set(names) or any(protected(name) for name in touched):
+                raise RuntimeError('Patch paths differ from the reviewed source paths.')
+            git(root, *STAT_OPTIONS, 'apply', '--index', '--whitespace=nowarn', '-', data=patch)
+        after = snapshot(root, names)
+        _, unstaged, untracked = changed_paths(root)
+        if (after['index'] != request['target_index'] or unstaged or untracked
+                or after['head'] != request['expected']['head']
+                or after['branch'] != request['expected']['branch']):
+            raise RuntimeError('Remote source differs from the reviewed patch after apply.')
+        return after
     if action == 'run':
         if snapshot(root, request['expected']['paths']) != request['expected']:
             raise RuntimeError('Remote source changed before command execution.')
@@ -579,7 +678,7 @@ class LoggedStderr:
         self.log.flush()
 
 
-def dispatch(request):
+def dispatch(request, root):
     directory = remote_history(request)
     directory.parent.mkdir(parents=True, exist_ok=True)
     created = False
@@ -617,7 +716,7 @@ def dispatch(request):
         sys.stderr = LoggedStderr(previous, log)
         try:
             print(f'{timestamp()} {request["action"]}', file=sys.stderr)
-            response = worker(request)
+            response = worker(request, root)
             state['phase'] = 'failed' if state.get('error') else 'completed'
             if request['action'] == 'lock':
                 response['remote_history'] = str(directory)
@@ -641,10 +740,58 @@ def dispatch(request):
             sys.stderr = previous
 
 
+def reply(request, root):
+    response = dispatch(request, root)
+    print(json.dumps(response, ensure_ascii=True), flush=True)
+
+
+def wait_child(pid):
+    _, status = os.waitpid(pid, 0)
+    code = os.waitstatus_to_exitcode(status)
+    return code if code >= 0 else 128 - code
+
+
+def supervise_operation(request, root):
+    # SSH can terminate the session leader while a build in its own session
+    # continues. The detached supervisor owns a copy of the operation flock.
+    # A Linux subreaper also covers grandchildren that close inherited fds,
+    # redirect all streams, or survive the death of the recording worker.
+    supervisor = os.fork()
+    if supervisor:
+        return wait_child(supervisor)
+    os.setsid()
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    PR_SET_CHILD_SUBREAPER = 36
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    child = os.fork()
+    if not child:
+        reply(request, root)
+        return 0
+    code = wait_child(child)
+    while True:
+        try:
+            os.wait()
+        except ChildProcessError:
+            return code
+
+
+def main():
+    request = json.loads(sys.stdin.buffer.readline())
+    root = mapped_root(request['relative'])
+    with repository_lock(root, request['action'], request['token']):
+        if request['action'] == 'lock':
+            reply(request, root)
+            sys.stdin.buffer.read()  # EOF when this invocation exits or disconnects.
+            return 0
+        return supervise_operation(request, root)
+
+
 if __name__ == '__main__':
     try:
-        response = dispatch(json.load(sys.stdin))
-        print(json.dumps(response, ensure_ascii=True), flush=True)
+        sys.exit(main())
     except (Exception, KeyboardInterrupt) as exc:
         display_output(sys.stderr.buffer,
                        ('Remote operation failed: ' + (str(exc) or 'interrupted') + '\n').encode(errors='backslashreplace'))

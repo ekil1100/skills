@@ -1,9 +1,8 @@
-"""Offline CLI integration tests using disposable repositories and real rsync.
+"""Offline CLI integration tests using disposable Git repositories and fake SSH.
 
-The actual remote worker is executed unchanged over fake SSH. Real rsync handles
-all capability checks, previews and transfers without a help-text adapter.
 Run: python3 -B -m unittest discover -s ets-runtime-remote-build/tests -v
 """
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -19,11 +18,11 @@ import unittest
 
 RUNNER = Path(__file__).resolve().parents[1] / "scripts" / "remote_build.py"
 WORKER = RUNNER.with_name("remote_ops.py")
-TOOLS = {name: shutil.which(name) for name in ("git", "rsync", "bash", "python3")}
+TOOLS = {name: shutil.which(name) for name in ("git", "bash", "python3")}
 PROTECTED = (".agent", ".agents", ".pi", ".claude", "CLAUDE.local.md")
 
 
-@unittest.skipUnless(all(TOOLS.values()), "git, rsync, bash and python3 are required")
+@unittest.skipUnless(all(TOOLS.values()), "git, bash and python3 are required")
 class RemoteBuildIntegrationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="remote-build-test-")
@@ -39,11 +38,11 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.remote = self.remote_home / self.relative
         self.ssh_log = self.base / "ssh.jsonl"
         self.ark_log = self.base / "ark.jsonl"
-        # Ignore host Git configuration, alternate worktrees, SSH/rsync overrides,
+        # Ignore host Git configuration, alternate worktrees, SSH overrides,
         # shell startup files and user hooks. Git transport is restricted to files.
         self.env = {
             key: value for key, value in os.environ.items()
-            if not key.startswith(("GIT_", "SSH_", "RSYNC_"))
+            if not key.startswith(("GIT_", "SSH_"))
             and key not in ("BASH_ENV", "ENV", "CDPATH", "SHELLOPTS", "BASHOPTS")
             and not key.startswith("BASH_FUNC_")
         }
@@ -85,8 +84,7 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
             if not args or args.pop(0) != 'work':
                 sys.exit('Fake SSH only accepts work; real SSH is never invoked.')
             command = shlex.split(args[0]) if len(args) == 1 else args
-            if not (command[:2] == ['bash', '-lc'] or
-                    command[:2] == ['rsync', '--server']):
+            if command[:2] != ['bash', '-lc']:
                 sys.exit('Unexpected fake SSH command: ' + repr(command))
             with open(os.environ['FAKE_SSH_LOG'], 'a') as log:
                 log.write(json.dumps(command) + '\\n')
@@ -97,7 +95,17 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
             os.chdir(os.environ['HOME'])
             if command[:2] == ['bash', '-lc'] and (
                     os.environ.get('FAKE_SSH_BREAK_RUN') or os.environ.get('FAKE_SSH_DROP_RESPONSE')):
-                data = sys.stdin.buffer.read()
+                data = sys.stdin.buffer.readline()
+                if json.loads(data)['action'] == 'lock':
+                    import threading
+                    owner = subprocess.Popen(command, stdin=subprocess.PIPE)
+                    owner.stdin.write(data)
+                    owner.stdin.flush()
+                    def close_on_eof():
+                        os.read(0, 1)
+                        owner.stdin.close()
+                    threading.Thread(target=close_on_eof, daemon=True).start()
+                    sys.exit(owner.wait())
                 if json.loads(data)['action'] == 'run':
                     if os.environ.get('FAKE_SSH_DROP_RESPONSE'):
                         subprocess.run(command, input=data, stdout=subprocess.DEVNULL)
@@ -193,7 +201,7 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(session, self.diagnostic(result))
             self.assertEqual(self.state(session)["phase"], "prepared")
             self.assertTrue((session / "preview.txt").is_file())
-            self.assertTrue((session / "files.nul").is_file())
+            self.assertTrue((session / "source.patch").is_file())
         return session
 
     @staticmethod
@@ -204,11 +212,21 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
     def records(path):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
+    def assert_lock_idle(self, state):
+        directory = Path(state['remote_lock'])
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (directory / 'operation').open('rb') as operation:
+                fcntl.flock(operation, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
     def apply(self, session):
         result = self.cli("apply", session=session)
         self.assertEqual(result.returncode, 0, self.diagnostic(result))
         self.assertEqual(self.state(session)["phase"], "applied")
-        self.assertFalse((session / "files.nul").exists())
+        self.assertFalse((session / "source.patch").exists())
 
     def assert_run_blocked(self, session):
         marker = self.remote_home / "must-not-run"
@@ -224,7 +242,7 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, self.diagnostic(result))
         self.assertIn(error, result.stderr, self.diagnostic(result))
         self.assertEqual(self.state(session)["phase"], "failed")
-        self.assertFalse((session / "files.nul").exists())
+        self.assertFalse((session / "source.patch").exists())
         self.assert_run_blocked(session)
 
     def test_explicit_remote_relative_persists_through_apply_and_run(self):
@@ -299,7 +317,7 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.assertEqual((saved / 'results/result.txt').read_text(), 'saved')
         self.assertIn('durable-before-disconnect', (saved / 'logs/command.log').read_text())
         self.assertEqual(json.loads((saved / 'run.json').read_text())['exit_code'], 7)
-        self.assertTrue(Path(self.state(session)['remote_lock']).exists())
+        self.assert_lock_idle(self.state(session))
 
     def test_prepare_uses_custom_local_state_root(self):
         self.env['XDG_STATE_HOME'] = str(self.home / 'custom state')
@@ -385,29 +403,16 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.assertEqual(again.returncode, 0, self.diagnostic(again))
         self.assertNotIn('Archived:', again.stdout)
 
-    def test_prepare_accepts_real_rsync_supported_options(self):
-        self.checked([TOOLS["rsync"], "--protect-args", "--version"])
-        self.prepare()
+    def test_clean_prepare_has_an_empty_patch_and_no_file_hashes(self):
+        session = self.prepare()
+        self.assertEqual((session / 'source.patch').read_bytes(), b'')
+        state = self.state(session)
+        for key in ('local', 'remote_before'):
+            self.assertEqual(state[key]['files'], [])
+        self.assertEqual(state['discards'][0]['tracked'], [])
+        self.apply(session)
 
-    def test_worker_inspect_accepts_real_rsync_supported_options(self):
-        env = dict(self.env, HOME=str(self.remote_home))
-        request = {"relative": self.relative.as_posix(), "token": "test-owner", "run_id": "worker-probe"}
-
-        def worker(action):
-            return self.invoke([sys.executable, "-B", WORKER],
-                               data=json.dumps(dict(request, action=action)), env=env)
-
-        locked = worker("lock")
-        self.assertEqual(locked.returncode, 0, self.diagnostic(locked))
-        try:
-            result = worker("inspect")
-            self.assertEqual(result.returncode, 0, self.diagnostic(result))
-            self.assertEqual(json.loads(result.stdout)["info"]["head"], self.head)
-        finally:
-            unlocked = worker("unlock")
-            self.assertEqual(unlocked.returncode, 0, self.diagnostic(unlocked))
-
-    def test_prepare_apply_run_mirrors_source_without_touching_metadata_or_artifacts(self):
+    def test_prepare_apply_run_patches_source_without_touching_metadata_or_artifacts(self):
         self.put(self.local, "source.txt", "staged content\n")
         self.git(self.local, "add", "source.txt")
         self.put(self.local, "source.txt", "final worktree content\n")
@@ -433,22 +438,25 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.put(self.remote, "out/remote-only.bin", "keep remote artifact\n")
         self.put(self.remote, ".git/info/exclude", "/src/generated.bin\n")
         self.put(self.remote, "src/generated.bin", "keep artifact beside source\n")
+        binary = self.local / 'tool.bin'
+        binary.write_bytes(bytes(range(256)) * 8)
+        binary.chmod(0o755)
         original_index = self.git(self.local, "ls-files", "--stage", "-z")
         original_status = self.git(self.local, "status", "--porcelain=v1", "-z")
-        remote_index = self.git(self.remote, "ls-files", "--stage", "-z")
         session = self.prepare()
         state = self.state(session)
         self.assertEqual(state["remote_root"], str(self.remote))
         self.assertEqual(state["original"]["info"]["head"], self.head)
         self.assertEqual(state["aligned"]["branch"], "master")
         self.assertFalse(state["discards"][0]["changed"])
-        listing = (session / "files.nul").read_bytes().split(b"\0")
+        listing = state["patch"]["paths"]
+        self.assertNotIn("src/nested.txt", listing)
         for name in ("new space\nline.txt", "delete space\nline.txt", "staged-delete.txt",
                      "unstaged-delete.txt", "source.txt"):
-            self.assertIn(os.fsencode(name), listing)
+            self.assertIn(name, listing)
         for name in metadata + ["out/local-only.bin"]:
-            self.assertNotIn(os.fsencode(name), listing)
-        self.assertIn("*deleting", (session / "preview.txt").read_text())
+            self.assertNotIn(name, listing)
+        self.assertIn('D\t"staged-delete.txt"', (session / "preview.txt").read_text())
         self.assertEqual((self.remote / "source.txt").read_text(), "baseline\n")
         self.assertTrue((self.remote / "staged-delete.txt").exists())
         self.assertFalse((self.remote / "staged-new.txt").exists())
@@ -471,7 +479,9 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.assertEqual((self.remote / "src/generated.bin").read_text(),
                          "keep artifact beside source\n")
         self.assertEqual((self.remote / ".git/info/exclude").read_text(), "/src/generated.bin\n")
-        self.assertEqual(self.git(self.remote, "ls-files", "--stage", "-z"), remote_index)
+        self.assertEqual((self.remote / 'tool.bin').read_bytes(), binary.read_bytes())
+        self.assertTrue(os.access(self.remote / 'tool.bin', os.X_OK))
+        self.assertEqual(self.git(self.remote, 'diff', '--name-only'), '')
         self.assertEqual(self.git(self.local, "ls-files", "--stage", "-z"), original_index)
         self.assertEqual(self.git(self.local, "status", "--porcelain=v1", "-z"), original_status)
         result = self.cli("run", session=session,
@@ -481,12 +491,10 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.assertEqual((command_dir / 'results/result.txt').read_text(), "built\n")
         self.assertEqual(self.records(self.ark_log), [
             {"args": ["build"], "cwd": str(self.remote), "home": str(self.remote_home)}])
-        self.assertTrue(any(call[:2] == ["rsync", "--server"]
-                            for call in self.records(self.ssh_log)))
         self.assertEqual(self.state(session)["commands"][0]["exit_code"], 0)
         self.assertEqual(self.state(session)["ark_sync"], "skipped")
         self.assertEqual(self.git(self.remote, "rev-parse", "HEAD").strip(), self.head)
-        self.assertFalse(Path(self.state(session)["remote_lock"]).exists())
+        self.assert_lock_idle(self.state(session))
 
     def test_discard_preserves_existing_stashes_and_ignored_artifacts(self):
         self.put(self.remote, "source.txt", "older saved work\n")
@@ -539,7 +547,7 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.assertFalse((self.remote / "remote-untracked.txt").exists())
         self.assertEqual((self.remote / "collision.txt").read_text(), "ignored destination\n")
         self.assertIn("Discard result:", (session / "logs/remote.log").read_text())
-        self.assertFalse(Path(state["remote_lock"]).exists())
+        self.assert_lock_idle(state)
         self.assert_run_blocked(session)
 
     def test_existing_ignored_destination_is_rejected_even_when_content_matches(self):
@@ -550,7 +558,7 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
                 self.put(self.remote, ".git/info/exclude", "/collision.txt\n")
                 session = self.prepare(succeeds=False, error="Remote ignored destination conflict")
                 self.assertEqual(self.state(session)["phase"], "failed")
-                self.assertFalse((session / "files.nul").exists())
+                self.assertFalse((session / "source.patch").exists())
                 self.assertEqual((self.remote / "collision.txt").read_text(), content)
                 self.assert_run_blocked(session)
 
@@ -587,31 +595,94 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.assert_apply_rejected(session, "Remote HEAD no longer matches")
         self.assertEqual(self.git(self.remote, "rev-parse", "HEAD").strip(), changed)
 
-    def test_wrong_head_without_shared_reference_stops_without_switching(self):
+    def test_unpublished_remote_branch_tip_is_preserved(self):
         self.git(self.remote, "commit", "--allow-empty", "-m", "Unshared remote HEAD")
         changed = self.git(self.remote, "rev-parse", "HEAD").strip()
-        session = self.prepare(succeeds=False, error="No matching shared branch")
+        session = self.prepare(succeeds=False, error="Remote branch tip is unavailable")
         self.assertEqual(self.state(session)["phase"], "failed")
         self.assertEqual(self.git(self.remote, "rev-parse", "HEAD").strip(), changed)
         self.assertEqual(self.git(self.remote, "branch", "--show-current").strip(), "master")
 
-    def test_shared_file_remote_aligns_to_exact_local_commit(self):
-        upstream = self.home / "upstream.git"
-        self.checked([TOOLS["git"], "clone", "--bare", str(self.local), str(upstream)])
-        self.git(self.local, "remote", "add", "origin", str(upstream))
-        self.git(self.remote, "remote", "set-url", "origin", str(upstream))
-        self.put(self.local, "source.txt", "new committed baseline\n")
-        self.git(self.local, "add", "source.txt")
-        self.git(self.local, "commit", "-m", "Shared baseline")
-        self.git(self.local, "push", "-u", "origin", "master")
-        target = self.git(self.local, "rev-parse", "HEAD").strip()
+    def test_unpublished_commits_use_existing_named_branch_as_patch_base(self):
+        self.git(self.local, 'switch', '-c', 'feature/work')
+        self.git(self.remote, 'branch', 'feature/work')
+        self.put(self.local, 'committed.txt', 'unpublished commit\n')
+        self.git(self.local, 'add', 'committed.txt')
+        self.git(self.local, 'commit', '-m', 'Unpublished')
+        self.put(self.local, 'source.txt', 'uncommitted change\n')
         session = self.prepare()
-        self.assertEqual(self.state(session)["original"]["info"]["head"], self.head)
-        self.assertEqual(self.state(session)["aligned"]["head"], target)
-        self.assertEqual(self.state(session)["aligned"]["branch"], "(detached)")
-        self.assertEqual(self.git(self.remote, "rev-parse", "HEAD").strip(), target)
-        self.assertEqual((self.remote / "source.txt").read_text(), "new committed baseline\n")
+        state = self.state(session)
+        self.assertEqual(state['aligned']['branch'], 'feature/work')
+        self.assertEqual(state['aligned']['head'], self.head)
+        self.assertEqual(set(state['patch']['paths']), {'committed.txt', 'source.txt'})
         self.apply(session)
+        self.assertEqual((self.remote / 'committed.txt').read_text(), 'unpublished commit\n')
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'feature/work').strip(), self.head)
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'master').strip(), self.head)
+
+    def test_known_rebased_branch_is_patched_without_moving_remote_tip(self):
+        self.put(self.remote, 'old.txt', 'before rebase\n')
+        self.git(self.remote, 'add', 'old.txt')
+        self.git(self.remote, 'commit', '-m', 'Original branch tip')
+        tip = self.git(self.remote, 'rev-parse', 'HEAD').strip()
+        self.git(self.local, 'fetch', str(self.remote), 'master')
+        self.put(self.local, 'source.txt', 'after rebase\n')
+        self.git(self.local, 'commit', '-am', 'Replacement tip')
+        session = self.prepare()
+        self.apply(session)
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'HEAD').strip(), tip)
+        self.assertFalse((self.remote / 'old.txt').exists())
+        self.assertEqual((self.remote / 'source.txt').read_text(), 'after rebase\n')
+
+    def test_missing_branch_is_created_at_shared_ancestor(self):
+        self.git(self.local, 'switch', '-c', 'feature/new')
+        self.put(self.local, 'committed.txt', 'unpublished\n')
+        self.git(self.local, 'add', 'committed.txt')
+        self.git(self.local, 'commit', '-m', 'Unpublished')
+        session = self.prepare()
+        self.apply(session)
+        self.assertEqual(self.git(self.remote, 'branch', '--show-current').strip(), 'feature/new')
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'HEAD').strip(), self.head)
+        self.assertEqual((self.remote / 'committed.txt').read_text(), 'unpublished\n')
+
+    def test_unpublished_sibling_branches_can_share_an_unreferenced_base(self):
+        self.git(self.remote, 'switch', '-c', 'remote-only')
+        self.git(self.remote, 'commit', '--allow-empty', '-m', 'Unpublished remote commit')
+        sibling = self.git(self.remote, 'rev-parse', 'HEAD')
+        self.git(self.local, 'switch', '-c', 'local-only')
+        self.git(self.local, 'commit', '--allow-empty', '-m', 'Unpublished local commit')
+        self.put(self.local, 'work.txt', 'worktree change\n')
+        session = self.prepare()
+        self.apply(session)
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'remote-only'), sibling)
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'local-only').strip(), self.head)
+        self.assertEqual((self.remote / 'work.txt').read_text(), 'worktree change\n')
+
+    def test_file_replaced_by_symlink_uses_one_reviewed_path(self):
+        path = self.local / 'source.txt'
+        path.unlink()
+        path.symlink_to('mode.sh')
+        session = self.prepare()
+        self.assertEqual(self.state(session)['patch']['paths'], ['source.txt'])
+        self.apply(session)
+        self.assertEqual(os.readlink(self.remote / 'source.txt'), 'mode.sh')
+
+    def test_ignored_destination_created_after_review_survives_apply(self):
+        self.put(self.remote, '.git/info/exclude', '/artifact.bin\n')
+        self.put(self.local, 'artifact.bin', 'local source\n')
+        session = self.prepare()
+        self.put(self.remote, 'artifact.bin', 'new build output\n')
+        self.assert_apply_rejected(session, 'Remote ignored destination conflict')
+        self.assertEqual((self.remote / 'artifact.bin').read_text(), 'new build output\n')
+
+    def test_same_commit_branch_switch_invalidates_review(self):
+        for root in (self.local, self.remote):
+            with self.subTest(root=root):
+                session = self.prepare()
+                self.git(root, 'switch', '-c', 'different')
+                self.assert_apply_rejected(session, 'Local source or index changed' if root == self.local
+                                           else 'Remote HEAD no longer matches')
+                self.git(root, 'switch', 'master')
 
     def test_alignment_rejects_protected_tree_changes(self):
         upstream = self.home / 'upstream.git'
@@ -654,6 +725,8 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
                 self.git(self.local, 'add', '-f', '-A', '--', '.pi')
                 self.git(self.local, 'commit', '-m', 'Changed protected tree')
                 self.git(self.local, 'push', 'origin', 'master')
+                self.git(self.remote, 'fetch', 'origin')
+                self.git(self.remote, 'branch', '-f', 'master', 'FETCH_HEAD')
                 self.prepare(succeeds=False, error='Target commit changes protected metadata')
                 self.assertEqual(self.git(self.remote, 'rev-parse', 'HEAD').strip(), old)
                 self.assertEqual(self.git(self.remote, 'ls-files', '--stage', '-z'), before)
@@ -680,6 +753,8 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.git(self.local, 'add', 'CLAUDE-local.md')
         self.git(self.local, 'commit', '-m', 'Ordinary source change')
         self.git(self.local, 'push', '-u', 'origin', 'master')
+        self.git(self.remote, 'fetch', 'origin')
+        self.git(self.remote, 'branch', '-f', 'master', 'FETCH_HEAD')
         session = self.prepare()
         self.apply(session)
         self.assertEqual((self.remote / 'CLAUDE-local.md').read_text(), 'ordinary source\n')
@@ -747,11 +822,11 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.assert_apply_rejected(session, "Directories and special files are not supported")
         self.assertEqual((self.remote / "source.txt/child").read_text(), "directory sentinel\n")
 
-    def test_changed_reviewed_file_list_blocks_apply(self):
+    def test_changed_reviewed_patch_blocks_apply(self):
         session = self.prepare()
-        with (session / "files.nul").open("ab") as stream:
+        with (session / "source.patch").open("ab") as stream:
             stream.write(b"unexpected.txt\0")
-        self.assert_apply_rejected(session, "Reviewed file list changed")
+        self.assert_apply_rejected(session, "Reviewed patch or preview changed")
         self.assertEqual(self.git(self.remote, "status", "--porcelain"), "")
 
     def test_run_before_apply_is_blocked(self):
@@ -767,17 +842,17 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.assertEqual(self.records(self.ark_log), [])
         self.assertEqual(self.state(session)["phase"], "failed")
 
-    def test_ssh_disconnect_retains_lock_and_does_not_retry_command(self):
+    def test_ssh_disconnect_releases_idle_lock_and_does_not_retry_command(self):
         session = self.prepare()
         self.apply(session)
         self.env['FAKE_SSH_BREAK_RUN'] = '1'
         result = self.cli('run', session=session, command='ark build')
         self.assertNotEqual(result.returncode, 0, self.diagnostic(result))
-        self.assertIn('Remote task state is uncertain; lock retained', result.stderr)
+        self.assertIn('Remote run failed (255)', result.stderr)
         state = self.state(session)
         self.assertEqual(state['phase'], 'failed')
         self.assertIsNone(state['commands'][0]['exit_code'])
-        self.assertTrue(Path(state['remote_lock']).is_dir())
+        self.assert_lock_idle(state)
         self.assertEqual(self.records(self.ark_log), [])
         again = self.cli('run', session=session, command='ark build')
         self.assertIn('Run requires a successfully applied session', again.stderr)
@@ -788,31 +863,35 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         env = dict(self.env, HOME=str(self.remote_home))
         request = {'relative': self.relative.as_posix(), 'token': 'other-owner',
                    'action': 'lock', 'run_id': 'lock-probe'}
-        locked = self.invoke([sys.executable, '-B', WORKER], data=json.dumps(request), env=env)
-        self.assertEqual(locked.returncode, 0, self.diagnostic(locked))
-        location = json.loads(locked.stdout)['lock']
-        self.prepare(succeeds=False, error='Remote operation locked')
-        self.assertEqual((self.remote / 'source.txt').read_text(), 'concurrent work\n')
-        self.assertEqual(self.git(self.remote, 'stash', 'list'), '')
-        self.assertEqual((Path(location) / 'owner').read_text(), 'other-owner')
+        with subprocess.Popen([sys.executable, '-B', WORKER], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, env=env, text=True) as owner:
+            try:
+                owner.stdin.write(json.dumps(request) + '\n')
+                owner.stdin.flush()
+                self.assertIn('lock', json.loads(owner.stdout.readline()))
+                self.prepare(succeeds=False, error='Remote operation locked')
+                self.assertEqual((self.remote / 'source.txt').read_text(), 'concurrent work\n')
+                self.assertEqual(self.git(self.remote, 'stash', 'list'), '')
+            finally:
+                owner.stdin.close()
+                owner.wait(timeout=10)
 
-    def test_failed_rsync_apply_blocks_build_and_keeps_recovery_lock(self):
+    def test_failed_patch_apply_blocks_build(self):
         self.put(self.local, 'source.txt', 'new local source\n')
         session = self.prepare()
-        self.make_executable('rsync', f'''
+        self.make_executable('git', f'''
             import os
             import sys
-            args = sys.argv[1:]
-            if any(arg.startswith('--files-from=') for arg in args) and '--dry-run' not in args:
+            if 'apply' in sys.argv and '--index' in sys.argv:
                 sys.exit(23)
-            os.execv({TOOLS['rsync']!r}, ['rsync', *args])
+            os.execv({TOOLS['git']!r}, ['git', *sys.argv[1:]])
         ''')
-        self.assert_apply_rejected(session, 'Rsync failed (23)')
-        self.assertTrue(Path(self.state(session)['remote_lock']).is_dir())
+        self.assert_apply_rejected(session, 'Command failed (23)')
+        self.assert_lock_idle(self.state(session))
         self.assertEqual((self.remote / 'source.txt').read_text(), 'baseline\n')
         self.assertEqual(self.records(self.ark_log), [])
 
-    def test_discard_failure_stops_before_mirror_without_touching_remote_work(self):
+    def test_discard_failure_stops_before_patch_without_touching_remote_work(self):
         self.put(self.remote, 'source.txt', 'remote work\n')
         self.make_executable('git', f'''
             import os
@@ -825,7 +904,7 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         session = self.prepare(succeeds=False, error='Injected discard failure')
         self.assertEqual((self.remote / 'source.txt').read_text(), 'remote work\n')
         self.assertEqual(self.git(self.remote, 'stash', 'list'), '')
-        self.assertFalse((session / 'files.nul').exists())
+        self.assertFalse((session / 'source.patch').exists())
         self.assert_run_blocked(session)
 
     def test_discard_prunes_only_newly_emptied_source_parents(self):
@@ -842,7 +921,7 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.assertEqual((self.remote / 'retained/artifact.bin').read_text(), 'ignored artifact\n')
         self.assertTrue((self.remote / 'empty-before').is_dir())
         self.assertEqual((self.remote / '.pi/settings').read_text(), 'protected metadata\n')
-        # Repeated prepare must also succeed before the regular file is mirrored.
+        # Repeated prepare must also succeed before the regular file is created.
         session = self.prepare()
         self.apply(session)
         self.assertEqual((self.remote / 'new').read_text(), 'local regular file\n')
@@ -951,14 +1030,14 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.git(self.local, 'commit', '-m', 'Attributes and special filename')
         target = self.git(self.local, 'rev-parse', 'HEAD').strip()
         self.git(self.remote, 'fetch', 'origin')
-        self.git(self.remote, 'switch', '--detach', target)
+        self.git(self.remote, 'merge', '--ff-only', target)
         (self.remote / 'source.txt').write_bytes(b'baseline\r\n')
         self.git(self.remote, 'add', '--', 'source.txt')
         self.assertEqual(self.git(self.remote, 'status', '--porcelain'), '')
         session = self.prepare()
         self.apply(session)
         self.assertEqual((self.remote / name).read_text(), 'quoted path\n')
-        self.assertEqual((self.remote / 'source.txt').read_bytes(), b'baseline\n')
+        self.assertEqual((self.remote / 'source.txt').read_bytes(), b'baseline\r\n')
 
     def test_forced_indexed_ignored_source_can_apply_and_run(self):
         self.put(self.local, 'out/forced.cc', 'force-added source\n')
@@ -985,10 +1064,10 @@ class RemoteBuildIntegrationTests(unittest.TestCase):
         self.assertEqual(state["commands"][0]["exit_code"], 23)
         self.assertEqual(self.records(self.ark_log), [
             {"args": ["build", "fail"], "cwd": str(self.remote), "home": str(self.remote_home)}])
-        self.assertFalse(Path(state["remote_lock"]).exists())
+        self.assert_lock_idle(state)
         self.assertEqual(self.git(self.remote, "rev-parse", "HEAD").strip(), self.head)
         self.assertEqual(self.git(self.remote, "stash", "list"), "")
-        # An ordinary command failure does not poison an otherwise valid mirror.
+        # An ordinary command failure does not poison the applied source state.
         result = self.cli("run", session=session, command="ark build")
         self.assertEqual(result.returncode, 0, self.diagnostic(result))
         self.assertEqual([record["args"] for record in self.records(self.ark_log)],
