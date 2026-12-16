@@ -1,11 +1,13 @@
 ---
 name: ets-runtime-remote-build
-description: 开发 OpenHarmony arkcompiler/ets_runtime，准备构建或运行测试时使用。默认在 SSH 主机 work 上切到同名分支、应用 Git 补丁、执行选定命令并保存结果。覆盖修改后的局部验证、单个 JS/TS 用例、原生 GTest 和 ARM64/QEMU。只读分析、仅修改或明确要求本地执行时跳过远端流程。
+description: 构建或测试 OpenHarmony arkcompiler/ets_runtime 时使用，包括局部验证、x64 debug、单个 JS/TS 用例、原生 GTest 和 ARM64/QEMU。默认在 SSH 主机 work 执行。远端专用工作区已有暂存改动时仍直接运行 prepare。仅当用户明确指定本机执行时使用本地构建。只读分析或仅修改源码时跳过构建流程。
 ---
 
 # ets_runtime 远程构建
 
-根据用户请求和组件文档确定最小构建目标或测试用例。用本技能的 `scripts/remote_build.py` 执行 `prepare`、`apply`、`run`。以下命令中 `$runner` 是该脚本的绝对路径，`$session` 是 `prepare` 输出的本地会话目录。
+根据用户请求和组件文档确定构建目标或测试用例。用户只指定 `x64 debug` 等构建配置时，在 `work` 上执行。即使远端专用工作区位于其他分支，或含已暂存、未暂存、未跟踪的源码改动，也直接运行 `prepare`。脚本负责清理源码并切到本地同名分支。核对补丁预览后执行 `apply`，再以 `run` 构建或测试。遇到错误时按远端会话记录排查，只有用户明确指定本机执行时才切换到本地。
+
+以下命令中 `$runner` 是本技能 `scripts/remote_build.py` 的绝对路径，`$session` 是 `prepare` 输出的本地会话目录。
 
 ## 准备分支与补丁
 
