@@ -29,7 +29,7 @@
 ## 1. 准备独立 checkout 与 Release 引擎
 
 - 默认将 JIT-Bench 放在 `$ark_root/JIT-Bench/`，与 `arkcompiler/` 同级。目录不存在时从 `https://gitcode.com/chaoxx/JIT-Bench.git` 克隆；已存在时先核对 origin、HEAD 和未提交修改，不覆盖或自动更新。用户指定的路径与版本优先；记录完整 commit，本轮前后对比保持 benchmark 版本不变。
-- JIT-Bench 只需 Python 3，不依赖第三方 Python 包；它使用**已构建**的引擎，不代替 ArkSteed 构建。确认产物与当前源码、架构、Release 模式及 `ets_runtime_enable_ark_steed=true` 配置匹配，尤其是实际加载的 `libark_jsoptimizer.so` 和 `libark_jsruntime.so`。只更新 `ark_js_vm` 不保证优化器库已更新。特殊用例的附加依赖以 spec 和 `run` 预检为准，例如声明 `arkAotProfile` 的用例还需要 `ark_aot_compiler`。
+- JIT-Bench 只需 Python 3，不依赖第三方 Python 包；它使用**已构建**的引擎，不代替 ArkSteed 构建。确认产物与当前源码、架构、Release 模式及 `ets_runtime_enable_ark_steed=true` 配置匹配，尤其是实际加载的 `libark_jsoptimizer.so` 和 `libark_jsruntime.so`。只更新 `ark_js_vm` 不保证优化器库已更新。按 spec 和 `run` 预检确认用例依赖。ArkSteed 性能测试排除依赖 `ark_aot_compiler` 的 `arkAotProfile` 用例。
 - 正式性能数据来自同一台机器上的原生执行。Debug、QEMU、强制 GC 或额外诊断配置只能用于对应的诊断实验，不作为默认 Release 性能基线；不自动运行功能测试的四配置矩阵。
 
 以下准备命令从 **ets_runtime checkout 根目录**开始；此后所有 `./jb-py` 命令均在 **JIT-Bench checkout 根目录**执行：
