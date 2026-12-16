@@ -1,0 +1,27 @@
+pi-extension-maintenance/SKILL.md
+  s_1bf2b6b84750d0::t_1656b0da2cc358 1-58
+.claude-plugin/marketplace.json
+  s_1bf2b6b84750d0::t_e767e6a4231f23 21
+README.md
+  s_1bf2b6b84750d0::t_685571038e87ac 9-16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "5.30.15",
+  "base_commit_sha": "ef5b5f106316d1ad4817517d79c62ec8d54e7fa9",
+  "prompts": {},
+  "sessions": {
+    "s_1bf2b6b84750d0": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a27cb3-8fed-7747-94d3-0569b3b9f602",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "like <zhenglike@h-partners.com>",
+      "custom_attributes": {
+        "stats_models": {"gpt-6.3-astra":{"additions":67}},
+        "stats_total_additions": 67
+      }
+    }
+  }
+}
