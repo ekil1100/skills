@@ -1,0 +1,28 @@
+ets-runtime/references/arksteed/references/jit-performance-tests.md
+  s_d49bd04a7f5c01::t_b10568f2a8057d 32
+ets-runtime/references/arksteed/development.md
+  s_d49bd04a7f5c01::t_c2546db5512759 12,237
+ets-runtime/SKILL.md
+  s_d49bd04a7f5c01::t_ef0ea787f1585f 3,17,25,171
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "5.30.15",
+  "base_commit_sha": "78e2f05b0d9b2420fbc9b7b601200f1e69e3bd00",
+  "prompts": {},
+  "sessions": {
+    "s_d49bd04a7f5c01": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a27de5-8496-75ba-967b-752de00507c0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "like <zhenglike@h-partners.com>",
+      "custom_attributes": {
+        "stats_models": {"gpt-6.3-astra":{"additions":7,"deletions":7}},
+        "stats_total_additions": 7,
+        "stats_total_deletions": 7
+      }
+    }
+  }
+}
