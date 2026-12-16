@@ -6,6 +6,14 @@ npx skills add ekil1100/skills -g
 
 ---
 
+**pi-extension-maintenance** - 检查当前 Pi 扩展的代码，适配最新稳定版 Pi，更新依赖并验证扩展加载和行为。
+
+```shell
+npx skills add https://github.com/ekil1100/skills --skill pi-extension-maintenance -y -g
+```
+
+例如：“维护当前 Pi 插件，适配最新版 Pi，更新依赖并跑测试。”
+
 **vite-plus** - 使用 Vite+ 创建应用或库、迁移现有项目、升级已有 Vite+，保留测试与构建行为，并在验证后逐项清理兼容配置。归属 `like` 插件。
 
 ```shell

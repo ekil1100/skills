@@ -18,6 +18,7 @@
         "./loop-review-fix",
         "./wiki-save",
         "./wiki-search",
+        "./pi-extension-maintenance",
         "./vite-plus"
       ]
     },
