@@ -1,0 +1,31 @@
+.claude-plugin/marketplace.json
+  s_defbcfb7051b58::t_2cafce01a191ae 22
+README.md
+  s_defbcfb7051b58::t_f9555cd5deefaf 17-24
+pi-extension-release/references/bootstrap.md
+  s_defbcfb7051b58::t_cc9191530bb7e0 1-50
+pi-extension-release/SKILL.md
+  s_defbcfb7051b58::t_1955072b8e11c2 1-35
+pi-extension-release/assets/publish-npm.yml
+  s_defbcfb7051b58::t_bdc84fd70a25ce 1-85
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "5.30.15",
+  "base_commit_sha": "7d373b3677fe49179ac57af582c23b426420f5d9",
+  "prompts": {},
+  "sessions": {
+    "s_defbcfb7051b58": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2785f-290a-72cd-87de-a25c36fb6b6a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "like <zhenglike@h-partners.com>",
+      "custom_attributes": {
+        "stats_models": {"gpt-6.3-astra":{"additions":179}},
+        "stats_total_additions": 179
+      }
+    }
+  }
+}
