@@ -19,6 +19,7 @@
         "./wiki-save",
         "./wiki-search",
         "./pi-extension-maintenance",
+        "./pi-extension-release",
         "./vite-plus"
       ]
     },

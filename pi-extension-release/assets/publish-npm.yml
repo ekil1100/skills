@@ -1,0 +1,85 @@
+name: Publish npm package
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact version from package.json
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-npm-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm
+    timeout-minutes: 15
+    env:
+      NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org/
+          package-manager-cache: false
+
+      - name: Check release ref and npm availability
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF" == "refs/tags/v$version" ]]
+          else
+            [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
+            [[ "$REQUESTED_VERSION" == "$version" ]]
+          fi
+          tag=latest
+          if [[ "$version" == *-* ]]; then tag=next; fi
+          npm view "$name" versions --json --prefer-online > "$RUNNER_TEMP/versions.json"
+          node -e 'const versions = [require(process.argv[1])].flat(); if (versions.includes(process.argv[2])) throw Error("Version already published")' "$RUNNER_TEMP/versions.json" "$version"
+          echo "NPM_TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Install, test and build
+        run: |
+          npm ci
+          npm run test --if-present
+          npm run check --if-present
+          npm run build --if-present
+
+      - name: Validate release archive
+        run: |
+          set -euo pipefail
+          archive=$(npm pack . --pack-destination "$RUNNER_TEMP" --silent)
+          file="$RUNNER_TEMP/$archive"
+          tar -xOf "$file" package/package.json > "$RUNNER_TEMP/manifest.json"
+          node - "$RUNNER_TEMP/manifest.json" <<'NODE'
+          const assert = require('node:assert/strict');
+          const source = require('./package.json');
+          const pkg = require(process.argv[2]);
+          assert.equal(pkg.name, source.name);
+          assert.equal(pkg.version, source.version);
+          assert.ok(!pkg.private, 'Private package');
+          assert.equal(new URL(pkg.publishConfig?.registry ?? process.env.NPM_CONFIG_REGISTRY).href, 'https://registry.npmjs.org/');
+          NODE
+          tar -tzf "$file"
+          sha1sum "$file"
+          echo "ARCHIVE=$file" >> "$GITHUB_ENV"
+
+      - name: Publish verified archive via OIDC
+        run: npm publish "$ARCHIVE" --access public --tag "$NPM_TAG"

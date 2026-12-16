@@ -14,6 +14,14 @@ npx skills add https://github.com/ekil1100/skills --skill pi-extension-maintenan
 
 例如：“维护当前 Pi 插件，适配最新版 Pi，更新依赖并跑测试。”
 
+**pi-extension-release** - 通过 GitHub Actions 发布 Pi 扩展到 npm。自动补齐缺失的发布流程，首次发布时给出手动发布命令和 OIDC 配置步骤。
+
+```shell
+npx skills add https://github.com/ekil1100/skills --skill pi-extension-release -y -g
+```
+
+例如：“release” 或 “帮这个 Pi 扩展配置首次 npm 发布。”
+
 **vite-plus** - 使用 Vite+ 创建应用或库、迁移现有项目、升级已有 Vite+，保留测试与构建行为，并在验证后逐项清理兼容配置。归属 `like` 插件。
 
 ```shell
